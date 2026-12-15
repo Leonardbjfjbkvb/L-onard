@@ -9,6 +9,8 @@ import {
 import {
   appendTranscriptChunk,
   finalizeActiveTranscripts,
+  formatVoiceConnectionDiagnostic,
+  parseServerSseChunk,
   type ClientToServerMessage,
   type ServerToClientMessage,
   type TranscriptEntry,
@@ -60,7 +62,7 @@ export function useTeddyLive(language: SupportedLang) {
 
   const levelsRef = useRef<AudioLevelsRef>({ input: 0, output: 0 });
   const wsRef = useRef<WebSocket | null>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const sseAbortRef = useRef<AbortController | null>(null);
   const httpSessionIdRef = useRef<string | null>(null);
   const httpAudioQueueRef = useRef<ClientToServerMessage[]>([]);
   const httpFlushTimerRef = useRef<number | null>(null);
@@ -73,6 +75,7 @@ export function useTeddyLive(language: SupportedLang) {
   const streamRef = useRef<MediaStream | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const micSinkGainRef = useRef<GainNode | null>(null);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const nextStartTimeRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
@@ -128,6 +131,14 @@ export function useTeddyLive(language: SupportedLang) {
       }
       processorNodeRef.current = null;
     }
+    if (micSinkGainRef.current) {
+      try {
+        micSinkGainRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      micSinkGainRef.current = null;
+    }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -155,15 +166,19 @@ export function useTeddyLive(language: SupportedLang) {
     try {
       while (httpAudioQueueRef.current.length > 0 && httpSessionIdRef.current === sessionId) {
         const batch = httpAudioQueueRef.current.splice(0, 8);
-        await fetch(`/api/live/input/${encodeURIComponent(sessionId)}`, {
+        const res = await fetch(`/api/live/input/${encodeURIComponent(sessionId)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ messages: batch }),
           credentials: 'same-origin',
         });
+        if (res.status === 404) {
+          sseAbortRef.current?.abort();
+          break;
+        }
       }
     } catch {
-      // Ignore transient flush failure; EventSource error handles fatal disconnect
+      // Handled by active SSE stream error/close path
     } finally {
       httpSendingRef.current = false;
     }
@@ -202,6 +217,7 @@ export function useTeddyLive(language: SupportedLang) {
       httpFlushTimerRef.current = null;
     }
     httpAudioQueueRef.current = [];
+    httpSendingRef.current = false;
 
     const ws = wsRef.current;
     wsRef.current = null;
@@ -215,12 +231,10 @@ export function useTeddyLive(language: SupportedLang) {
       }
     }
 
-    const es = eventSourceRef.current;
-    eventSourceRef.current = null;
-    if (es) {
-      es.onmessage = null;
-      es.onerror = null;
-      es.close();
+    const abortController = sseAbortRef.current;
+    sseAbortRef.current = null;
+    if (abortController) {
+      abortController.abort();
     }
 
     const sessionId = httpSessionIdRef.current;
@@ -280,7 +294,7 @@ export function useTeddyLive(language: SupportedLang) {
       if (float32.length === 0) return;
 
       const audioBuffer = ctx.createBuffer(1, float32.length, 24000);
-      audioBuffer.copyToChannel(new Float32Array(float32), 0);
+      audioBuffer.getChannelData(0).set(float32);
 
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
@@ -315,15 +329,24 @@ export function useTeddyLive(language: SupportedLang) {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (err) {
+        const errorName = err instanceof DOMException ? err.name : '';
+        if (errorName === 'NotAllowedError' || errorName === 'PermissionDeniedError') {
+          throw err;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       streamRef.current = stream;
       setMicAvailable(true);
       setNotice(null);
@@ -343,7 +366,7 @@ export function useTeddyLive(language: SupportedLang) {
       try {
         source = inputCtx.createMediaStreamSource(stream);
       } catch {
-        // Mobile browsers (e.g. Firefox/some WebKit builds) require matching the track sample rate
+        // Mobile browsers require matching the track hardware sample rate
         void inputCtx.close().catch(() => {});
         inputCtx = new AudioContext();
         inputCtxRef.current = inputCtx;
@@ -352,6 +375,12 @@ export function useTeddyLive(language: SupportedLang) {
         }
         source = inputCtx.createMediaStreamSource(stream);
       }
+
+      // Route capture graph into a zero-gain node so browsers keep pulling frames without echoing mic to speakers
+      const silentSink = inputCtx.createGain();
+      silentSink.gain.value = 0;
+      silentSink.connect(inputCtx.destination);
+      micSinkGainRef.current = silentSink;
 
       const forwardPcm = (samples: Float32Array) => {
         if (isMutedRef.current || transportModeRef.current === 'none') {
@@ -376,7 +405,7 @@ export function useTeddyLive(language: SupportedLang) {
             forwardPcm(event.data);
           };
           source.connect(workletNode);
-          workletNode.connect(inputCtx.destination);
+          workletNode.connect(silentSink);
           workletNodeRef.current = workletNode;
           return;
         } catch {
@@ -389,7 +418,7 @@ export function useTeddyLive(language: SupportedLang) {
         forwardPcm(event.inputBuffer.getChannelData(0));
       };
       source.connect(processor);
-      processor.connect(inputCtx.destination);
+      processor.connect(silentSink);
       processorNodeRef.current = processor;
     } catch {
       setMicAvailable(false);
@@ -462,60 +491,135 @@ export function useTeddyLive(language: SupportedLang) {
     ]
   );
 
-  const connectViaSse = useCallback(async () => {
+  const diagnoseBackendFailure = useCallback(async (fallbackDetail?: string): Promise<string> => {
     try {
-      const response = await fetch('/api/live/start', {
+      const res = await fetch('/api/health', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        return formatVoiceConnectionDiagnostic({
+          lang: languageRef.current,
+          isStaticHost: true,
+        });
+      }
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        hasApiKey?: boolean;
+      } | null;
+      if (!res.ok || !data || typeof data.ok !== 'boolean') {
+        return formatVoiceConnectionDiagnostic({
+          lang: languageRef.current,
+          isStaticHost: true,
+        });
+      }
+      if (data.hasApiKey === false) {
+        return formatVoiceConnectionDiagnostic({
+          lang: languageRef.current,
+          hasApiKey: false,
+        });
+      }
+      return formatVoiceConnectionDiagnostic({
+        lang: languageRef.current,
+        detail: fallbackDetail,
+      });
+    } catch {
+      return formatVoiceConnectionDiagnostic({
+        lang: languageRef.current,
+        detail: fallbackDetail,
+      });
+    }
+  }, []);
+
+  const connectViaSse = useCallback(async () => {
+    const abortController = new AbortController();
+    sseAbortRef.current = abortController;
+
+    try {
+      const startRes = await fetch('/api/live/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lang: languageRef.current }),
         credentials: 'same-origin',
+        signal: abortController.signal,
       });
 
-      const payload = (await response.json().catch(() => ({}))) as {
+      const startContentType = startRes.headers.get('content-type') ?? '';
+      if (!startContentType.includes('application/json')) {
+        const msg = await diagnoseBackendFailure();
+        throw new Error(msg);
+      }
+
+      const payload = (await startRes.json().catch(() => ({}))) as {
         sessionId?: string;
         error?: string;
       };
 
-      if (!response.ok || !payload.sessionId) {
-        throw new Error(payload.error || 'Unable to start Teddy’s live voice session.');
+      if (!startRes.ok || !payload.sessionId) {
+        const msg = await diagnoseBackendFailure(payload.error);
+        throw new Error(msg);
       }
 
       const sessionId = payload.sessionId;
       httpSessionIdRef.current = sessionId;
       transportModeRef.current = 'sse';
 
-      const es = new EventSource(`/api/live/events/${encodeURIComponent(sessionId)}`, {
-        withCredentials: true,
+      const eventsRes = await fetch(`/api/live/events/${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: abortController.signal,
       });
-      eventSourceRef.current = es;
 
-      es.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as ServerToClientMessage;
+      const eventsType = eventsRes.headers.get('content-type') ?? '';
+      if (!eventsRes.ok || !eventsType.includes('text/event-stream') || !eventsRes.body) {
+        const msg = await diagnoseBackendFailure(
+          eventsRes.status === 404
+            ? 'Live voice session expired before streaming started. Please try again.'
+            : undefined
+        );
+        throw new Error(msg);
+      }
+
+      const reader = eventsRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (sseAbortRef.current === abortController) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const { events, rest } = parseServerSseChunk(buffer);
+        buffer = rest;
+        for (const msg of events) {
           handleServerMessage(msg);
-        } catch {
-          // Ignore malformed frame
         }
-      };
+      }
 
-      es.onerror = () => {
-        if (eventSourceRef.current !== es) return;
+      if (sseAbortRef.current === abortController && statusRef.current !== 'error') {
+        teardownTransport();
+        cleanupAudio();
+        setTranscript((prev) => finalizeActiveTranscripts(prev));
+        updateStatus('idle');
+      }
+    } catch (err) {
+      if (abortController.signal.aborted && sseAbortRef.current !== abortController) {
+        return;
+      }
+      if (sseAbortRef.current === abortController) {
+        const rawDetail = err instanceof Error ? err.message : undefined;
+        const friendly = await diagnoseBackendFailure(rawDetail);
         if (statusRef.current !== 'error') {
-          setErrorMessage('Teddy’s live voice connection was interrupted. Please try again.');
+          setErrorMessage(friendly);
           updateStatus('error');
         }
         teardownTransport();
         cleanupAudio();
-      };
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to connect to Teddy’s live voice service.';
-      setErrorMessage(message);
-      updateStatus('error');
-      teardownTransport();
-      cleanupAudio();
+      }
     }
-  }, [cleanupAudio, handleServerMessage, teardownTransport, updateStatus]);
+  }, [cleanupAudio, diagnoseBackendFailure, handleServerMessage, teardownTransport, updateStatus]);
 
   const connect = useCallback(
     async (options?: { initialPrompt?: string }) => {
@@ -540,10 +644,10 @@ export function useTeddyLive(language: SupportedLang) {
           outputCtx = new AudioContext();
         }
         outputCtxRef.current = outputCtx;
+        // Unlock iOS Safari audio synchronously inside user gesture before any await
         if (outputCtx.state === 'suspended') {
-          await outputCtx.resume();
+          void outputCtx.resume().catch(() => {});
         }
-        // Unlock iOS Safari audio output synchronously inside user gesture
         const unlockBuffer = outputCtx.createBuffer(1, 1, 24000);
         const unlockSource = outputCtx.createBufferSource();
         unlockSource.buffer = unlockBuffer;
@@ -590,7 +694,7 @@ export function useTeddyLive(language: SupportedLang) {
         if (!receivedReady) {
           triggerSseFallback();
         }
-      }, 4500);
+      }, 2500);
 
       ws.onmessage = (event) => {
         let msg: ServerToClientMessage;

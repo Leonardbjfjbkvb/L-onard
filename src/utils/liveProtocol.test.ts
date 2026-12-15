@@ -7,9 +7,11 @@ import {
 import {
   appendTranscriptChunk,
   finalizeActiveTranscripts,
+  formatVoiceConnectionDiagnostic,
   normalizeSupportedLang,
   parseClientInputBatch,
   parseClientMessage,
+  parseServerSseChunk,
   type TranscriptEntry,
 } from './liveProtocol';
 
@@ -96,3 +98,30 @@ test('buildTeddySystemInstruction includes all 5 languages, male voice tone, and
   assert.match(frPrompt, /Copal Beach/);
   assert.match(frPrompt, /ESCE International Business School/);
 });
+
+test('parseServerSseChunk decodes complete events and preserves trailing incomplete frames', () => {
+  const chunk1 = ': connected\n\ndata: {"type":"ready","model":"gemini-4-live","voice":"Charon","lang":"fr"}\n\ndata: {"type":"output_trans';
+  const first = parseServerSseChunk(chunk1);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].type, 'ready');
+  assert.equal(first.rest, 'data: {"type":"output_trans');
+
+  const chunk2 = `${first.rest}cript","text":"Bonjour"}\n\ndata: {"type":"turn_complete"}\n\n`;
+  const second = parseServerSseChunk(chunk2);
+  assert.equal(second.events.length, 2);
+  assert.deepEqual(second.events[0], { type: 'output_transcript', text: 'Bonjour' });
+  assert.deepEqual(second.events[1], { type: 'turn_complete' });
+  assert.equal(second.rest, '');
+});
+
+test('formatVoiceConnectionDiagnostic gives clear localized errors for static hosts and missing API keys', () => {
+  const staticMsg = formatVoiceConnectionDiagnostic({ lang: 'fr', isStaticHost: true });
+  assert.match(staticMsg, /GitHub Pages|statique/i);
+
+  const keyMsg = formatVoiceConnectionDiagnostic({ lang: 'en', hasApiKey: false });
+  assert.match(keyMsg, /GEMINI_API_KEY/);
+
+  const detailMsg = formatVoiceConnectionDiagnostic({ lang: 'fr', detail: 'Custom upstream error' });
+  assert.equal(detailMsg, 'Custom upstream error');
+});
+

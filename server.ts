@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express, { type Response } from 'express';
 import http from 'http';
 import path from 'path';
@@ -20,10 +21,15 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Container nginx listens on PORT=8080 and proxies to DEFAULT_APP_PORT=3000.
-// Never bind to 8080 when nginx owns it.
-const PORT = Number(process.env.DEFAULT_APP_PORT) || 3000;
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const distDir = path.resolve(__dirname, 'dist');
+// In AI Studio containers nginx listens on NGINX_PORT=8080 and proxies to DEFAULT_APP_PORT=3000.
+// On standalone Cloud Run / Render / Railway deployments from GitHub, PORT is assigned directly to the Node process.
+const PORT = process.env.NGINX_PORT
+  ? Number(process.env.DEFAULT_APP_PORT) || 3000
+  : Number(process.env.PORT || process.env.DEFAULT_APP_PORT) || 3000;
+const IS_PRODUCTION =
+  process.env.NODE_ENV === 'production' ||
+  (process.env.NODE_ENV !== 'development' && fs.existsSync(path.join(distDir, 'index.html')));
 
 // Live API (BidiGenerateContent) requires v1beta on @google/genai >= 3.0.0.
 export const liveAi = new GoogleGenAI({
@@ -326,6 +332,7 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
+    res.write(': connected\n\n');
 
     bridge.sseRes = res;
 
@@ -340,8 +347,10 @@ async function startServer() {
       }
     }, 15000);
 
-    req.on('close', () => {
-      closeHttpBridgeSession(bridge.id);
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        closeHttpBridgeSession(bridge.id);
+      }
     });
   });
 
@@ -383,8 +392,10 @@ async function startServer() {
   });
 
   if (IS_PRODUCTION) {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
+    app.all('/api/*', (_req, res) => {
+      res.status(404).json({ error: 'API route not found.' });
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

@@ -115,3 +115,93 @@ export function finalizeActiveTranscripts(entries: TranscriptEntry[]): Transcrip
   });
   return changed ? next : entries;
 }
+
+export function parseServerSseChunk(buffer: string): {
+  events: ServerToClientMessage[];
+  rest: string;
+} {
+  const normalized = buffer.replace(/\r\n/g, '\n');
+  const blocks = normalized.split('\n\n');
+  const rest = blocks.pop() ?? '';
+  const events: ServerToClientMessage[] = [];
+
+  for (const block of blocks) {
+    const lines = block.split('\n');
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const rawJson = dataLines.join('\n').trim();
+    if (!rawJson) continue;
+    try {
+      const parsed = JSON.parse(rawJson) as ServerToClientMessage;
+      if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
+        events.push(parsed);
+      }
+    } catch {
+      // Ignore malformed SSE payload
+    }
+  }
+
+  return { events, rest };
+}
+
+export function formatVoiceConnectionDiagnostic(params: {
+  lang: SupportedLang;
+  isStaticHost?: boolean;
+  hasApiKey?: boolean;
+  detail?: string;
+}): string {
+  const { lang, isStaticHost, hasApiKey, detail } = params;
+
+  if (isStaticHost) {
+    switch (lang) {
+      case 'fr':
+        return "Le serveur vocal de Teddy (Node/Express) est absent sur cet hébergement statique (ex. GitHub Pages). Déployez via AI Studio ou un serveur Node (Cloud Run, Render) avec GEMINI_API_KEY.";
+      case 'es':
+        return 'El servidor de voz de Teddy no está activo en este alojamiento estático (ej. GitHub Pages). Despliegue mediante AI Studio o un servidor Node (Cloud Run, Render) con GEMINI_API_KEY.';
+      case 'pt':
+        return 'O servidor de voz do Teddy não está ativo nesta hospedagem estática (ex. GitHub Pages). Faça o deploy pelo AI Studio ou servidor Node (Cloud Run, Render) com GEMINI_API_KEY.';
+      case 'zh':
+        return '当前为静态托管环境（例如 GitHub Pages），未运行 Teddy 的实时语音后端服务。请通过 AI Studio 或支持 Node 的服务（如 Cloud Run、Render）部署并配置 GEMINI_API_KEY。';
+      default:
+        return 'Teddy’s voice backend server is not running on this static host (e.g. GitHub Pages). Deploy via AI Studio or a Node host (Cloud Run, Render) with GEMINI_API_KEY configured.';
+    }
+  }
+
+  if (hasApiKey === false) {
+    switch (lang) {
+      case 'fr':
+        return 'La clé GEMINI_API_KEY est manquante sur le serveur. Configurez-la dans les variables d’environnement / Secrets.';
+      case 'es':
+        return 'Falta la clave GEMINI_API_KEY en el servidor. Configúrela en Secrets / variables de entorno.';
+      case 'pt':
+        return 'A chave GEMINI_API_KEY está ausente no servidor. Configure-a nas variáveis de ambiente / Secrets.';
+      case 'zh':
+        return '服务器缺少 GEMINI_API_KEY，请在环境变量或 Secrets 中配置。';
+      default:
+        return 'GEMINI_API_KEY is missing on the server. Configure it in your Secrets or environment variables.';
+    }
+  }
+
+  if (detail && detail.trim().length > 0) {
+    return detail.trim();
+  }
+
+  switch (lang) {
+    case 'fr':
+      return 'Impossible de se connecter au service vocal de Teddy. Veuillez réessayer.';
+    case 'es':
+      return 'No se pudo conectar con el servicio de voz de Teddy. Inténtelo de nuevo.';
+    case 'pt':
+      return 'Não foi possível conectar ao serviço de voz do Teddy. Tente novamente.';
+    case 'zh':
+      return '无法连接到 Teddy 的实时语音服务，请重试。';
+    default:
+      return 'Unable to connect to Teddy’s live voice service. Please try again.';
+  }
+}
+

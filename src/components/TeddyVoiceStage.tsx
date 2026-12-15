@@ -191,7 +191,7 @@ export function TeddyVoiceStage({ language, onSelectLanguage }: TeddyVoiceStageP
               <p
                 role="status"
                 aria-live="polite"
-                className={`mt-2 min-h-[20px] text-xs font-medium ${
+                className={`mt-2 min-h-[20px] max-w-md text-xs leading-relaxed font-medium ${
                   status === 'error' ? 'text-[#8C2D2D]' : 'text-[var(--color-stone)]'
                 }`}
               >
