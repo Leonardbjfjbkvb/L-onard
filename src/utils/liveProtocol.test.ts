@@ -8,6 +8,7 @@ import {
   appendTranscriptChunk,
   finalizeActiveTranscripts,
   normalizeSupportedLang,
+  parseClientInputBatch,
   parseClientMessage,
   type TranscriptEntry,
 } from './liveProtocol';
@@ -37,6 +38,26 @@ test('parseClientMessage parses valid payloads and rejects malformed input', () 
   });
   assert.equal(parseClientMessage('not-json'), null);
   assert.equal(parseClientMessage(JSON.stringify({ type: 'text', text: '   ' })), null);
+});
+
+test('parseClientInputBatch handles single messages and arrays while skipping invalid entries', () => {
+  assert.deepEqual(
+    parseClientInputBatch({
+      messages: [
+        { type: 'audio', data: 'PCM1' },
+        { type: 'text', text: '  ' },
+        { type: 'set_language', lang: 'pt' },
+      ],
+    }),
+    [
+      { type: 'audio', data: 'PCM1' },
+      { type: 'set_language', lang: 'pt' },
+    ]
+  );
+  assert.deepEqual(parseClientInputBatch({ type: 'text', text: 'Olá' }), [
+    { type: 'text', text: 'Olá' },
+  ]);
+  assert.deepEqual(parseClientInputBatch(null), []);
 });
 
 test('appendTranscriptChunk merges active speaker turns and splits on speaker change', () => {

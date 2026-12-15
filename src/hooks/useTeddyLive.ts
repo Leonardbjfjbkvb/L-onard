@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SupportedLang } from '../data/leonardProfile';
 import {
   computeRmsLevel,
+  downsampleTo16k,
   float32ToPcm16Base64,
   pcm16Base64ToFloat32,
 } from '../utils/audioPcm';
 import {
   appendTranscriptChunk,
   finalizeActiveTranscripts,
+  type ClientToServerMessage,
   type ServerToClientMessage,
   type TranscriptEntry,
 } from '../utils/liveProtocol';
@@ -58,6 +60,13 @@ export function useTeddyLive(language: SupportedLang) {
 
   const levelsRef = useRef<AudioLevelsRef>({ input: 0, output: 0 });
   const wsRef = useRef<WebSocket | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const httpSessionIdRef = useRef<string | null>(null);
+  const httpAudioQueueRef = useRef<ClientToServerMessage[]>([]);
+  const httpFlushTimerRef = useRef<number | null>(null);
+  const httpSendingRef = useRef<boolean>(false);
+  const transportModeRef = useRef<'none' | 'ws' | 'sse'>('none');
+
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -70,6 +79,8 @@ export function useTeddyLive(language: SupportedLang) {
   const statusRef = useRef<LiveConnectionStatus>('idle');
   const pendingTextRef = useRef<string | null>(null);
   const idCounterRef = useRef<number>(0);
+  const languageRef = useRef<SupportedLang>(language);
+  languageRef.current = language;
 
   const nextId = useCallback(() => {
     idCounterRef.current += 1;
@@ -135,8 +146,63 @@ export function useTeddyLive(language: SupportedLang) {
     levelsRef.current = { input: 0, output: 0 };
   }, [stopPlaybackQueue]);
 
-  const disconnect = useCallback(() => {
-    pendingTextRef.current = null;
+  const flushHttpInputQueue = useCallback(async () => {
+    const sessionId = httpSessionIdRef.current;
+    if (!sessionId || httpSendingRef.current || httpAudioQueueRef.current.length === 0) {
+      return;
+    }
+    httpSendingRef.current = true;
+    try {
+      while (httpAudioQueueRef.current.length > 0 && httpSessionIdRef.current === sessionId) {
+        const batch = httpAudioQueueRef.current.splice(0, 8);
+        await fetch(`/api/live/input/${encodeURIComponent(sessionId)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ messages: batch }),
+          credentials: 'same-origin',
+        });
+      }
+    } catch {
+      // Ignore transient flush failure; EventSource error handles fatal disconnect
+    } finally {
+      httpSendingRef.current = false;
+    }
+  }, []);
+
+  const sendClientMessage = useCallback(
+    (msg: ClientToServerMessage) => {
+      if (transportModeRef.current === 'ws') {
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(msg));
+        }
+        return;
+      }
+
+      if (transportModeRef.current === 'sse' && httpSessionIdRef.current) {
+        httpAudioQueueRef.current.push(msg);
+        if (msg.type !== 'audio' || httpAudioQueueRef.current.length >= 2) {
+          void flushHttpInputQueue();
+        } else if (httpFlushTimerRef.current === null) {
+          httpFlushTimerRef.current = window.setTimeout(() => {
+            httpFlushTimerRef.current = null;
+            void flushHttpInputQueue();
+          }, 180);
+        }
+      }
+    },
+    [flushHttpInputQueue]
+  );
+
+  const teardownTransport = useCallback(() => {
+    transportModeRef.current = 'none';
+
+    if (httpFlushTimerRef.current !== null) {
+      window.clearTimeout(httpFlushTimerRef.current);
+      httpFlushTimerRef.current = null;
+    }
+    httpAudioQueueRef.current = [];
+
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws) {
@@ -148,10 +214,33 @@ export function useTeddyLive(language: SupportedLang) {
         ws.close();
       }
     }
+
+    const es = eventSourceRef.current;
+    eventSourceRef.current = null;
+    if (es) {
+      es.onmessage = null;
+      es.onerror = null;
+      es.close();
+    }
+
+    const sessionId = httpSessionIdRef.current;
+    httpSessionIdRef.current = null;
+    if (sessionId) {
+      void fetch(`/api/live/stop/${encodeURIComponent(sessionId)}`, {
+        method: 'POST',
+        keepalive: true,
+        credentials: 'same-origin',
+      }).catch(() => {});
+    }
+  }, []);
+
+  const disconnect = useCallback(() => {
+    pendingTextRef.current = null;
+    teardownTransport();
     cleanupAudio();
     setTranscript((prev) => finalizeActiveTranscripts(prev));
     updateStatus('idle');
-  }, [cleanupAudio, updateStatus]);
+  }, [cleanupAudio, teardownTransport, updateStatus]);
 
   // Sample output audio amplitude for the visual ring while Teddy speaks
   useEffect(() => {
@@ -216,7 +305,9 @@ export function useTeddyLive(language: SupportedLang) {
     [updateStatus]
   );
 
-  const startMicCapture = useCallback(async (ws: WebSocket) => {
+  const startMicCapture = useCallback(async () => {
+    if (streamRef.current) return;
+
     if (!navigator.mediaDevices?.getUserMedia) {
       setMicAvailable(false);
       setNotice('mic_unavailable');
@@ -237,22 +328,40 @@ export function useTeddyLive(language: SupportedLang) {
       setMicAvailable(true);
       setNotice(null);
 
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      let inputCtx: AudioContext;
+      try {
+        inputCtx = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        inputCtx = new AudioContext();
+      }
       inputCtxRef.current = inputCtx;
       if (inputCtx.state === 'suspended') {
         await inputCtx.resume();
       }
 
-      const source = inputCtx.createMediaStreamSource(stream);
+      let source: MediaStreamAudioSourceNode;
+      try {
+        source = inputCtx.createMediaStreamSource(stream);
+      } catch {
+        // Mobile browsers (e.g. Firefox/some WebKit builds) require matching the track sample rate
+        void inputCtx.close().catch(() => {});
+        inputCtx = new AudioContext();
+        inputCtxRef.current = inputCtx;
+        if (inputCtx.state === 'suspended') {
+          await inputCtx.resume();
+        }
+        source = inputCtx.createMediaStreamSource(stream);
+      }
 
       const forwardPcm = (samples: Float32Array) => {
-        if (isMutedRef.current || ws.readyState !== WebSocket.OPEN) {
+        if (isMutedRef.current || transportModeRef.current === 'none') {
           levelsRef.current.input = 0;
           return;
         }
-        levelsRef.current.input = computeRmsLevel(samples);
-        const base64 = float32ToPcm16Base64(samples);
-        ws.send(JSON.stringify({ type: 'audio', data: base64 }));
+        const resampled = downsampleTo16k(samples, inputCtx.sampleRate);
+        levelsRef.current.input = computeRmsLevel(resampled);
+        const base64 = float32ToPcm16Base64(resampled);
+        sendClientMessage({ type: 'audio', data: base64 });
       };
 
       if (inputCtx.audioWorklet) {
@@ -286,11 +395,135 @@ export function useTeddyLive(language: SupportedLang) {
       setMicAvailable(false);
       setNotice('mic_unavailable');
     }
-  }, []);
+  }, [sendClientMessage]);
+
+  const handleServerMessage = useCallback(
+    (msg: ServerToClientMessage) => {
+      if (msg.type === 'ready') {
+        updateStatus('listening');
+        void startMicCapture();
+        if (pendingTextRef.current) {
+          const promptText = pendingTextRef.current;
+          pendingTextRef.current = null;
+          setTranscript((prev) =>
+            finalizeActiveTranscripts(appendTranscriptChunk(prev, 'user', promptText, nextId))
+          );
+          sendClientMessage({ type: 'text', text: promptText });
+        }
+        return;
+      }
+
+      if (msg.type === 'audio') {
+        scheduleOutputAudio(msg.data);
+        return;
+      }
+
+      if (msg.type === 'input_transcript') {
+        setTranscript((prev) => appendTranscriptChunk(prev, 'user', msg.text, nextId));
+        return;
+      }
+
+      if (msg.type === 'output_transcript') {
+        setTranscript((prev) => appendTranscriptChunk(prev, 'teddy', msg.text, nextId));
+        return;
+      }
+
+      if (msg.type === 'interrupted') {
+        stopPlaybackQueue();
+        setTranscript((prev) => finalizeActiveTranscripts(prev));
+        updateStatus('listening');
+        return;
+      }
+
+      if (msg.type === 'turn_complete') {
+        setTranscript((prev) => finalizeActiveTranscripts(prev));
+        if (activeSourcesRef.current.size === 0 && statusRef.current === 'speaking') {
+          updateStatus('listening');
+        }
+        return;
+      }
+
+      if (msg.type === 'error') {
+        setErrorMessage(msg.message);
+        updateStatus('error');
+        teardownTransport();
+        cleanupAudio();
+      }
+    },
+    [
+      cleanupAudio,
+      nextId,
+      scheduleOutputAudio,
+      sendClientMessage,
+      startMicCapture,
+      stopPlaybackQueue,
+      teardownTransport,
+      updateStatus,
+    ]
+  );
+
+  const connectViaSse = useCallback(async () => {
+    try {
+      const response = await fetch('/api/live/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lang: languageRef.current }),
+        credentials: 'same-origin',
+      });
+
+      const payload = (await response.json().catch(() => ({}))) as {
+        sessionId?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !payload.sessionId) {
+        throw new Error(payload.error || 'Unable to start Teddy’s live voice session.');
+      }
+
+      const sessionId = payload.sessionId;
+      httpSessionIdRef.current = sessionId;
+      transportModeRef.current = 'sse';
+
+      const es = new EventSource(`/api/live/events/${encodeURIComponent(sessionId)}`, {
+        withCredentials: true,
+      });
+      eventSourceRef.current = es;
+
+      es.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data) as ServerToClientMessage;
+          handleServerMessage(msg);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      es.onerror = () => {
+        if (eventSourceRef.current !== es) return;
+        if (statusRef.current !== 'error') {
+          setErrorMessage('Teddy’s live voice connection was interrupted. Please try again.');
+          updateStatus('error');
+        }
+        teardownTransport();
+        cleanupAudio();
+      };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to connect to Teddy’s live voice service.';
+      setErrorMessage(message);
+      updateStatus('error');
+      teardownTransport();
+      cleanupAudio();
+    }
+  }, [cleanupAudio, handleServerMessage, teardownTransport, updateStatus]);
 
   const connect = useCallback(
     async (options?: { initialPrompt?: string }) => {
-      if (statusRef.current === 'connecting' || statusRef.current === 'listening' || statusRef.current === 'speaking') {
+      if (
+        statusRef.current === 'connecting' ||
+        statusRef.current === 'listening' ||
+        statusRef.current === 'speaking'
+      ) {
         return;
       }
 
@@ -300,11 +533,23 @@ export function useTeddyLive(language: SupportedLang) {
       pendingTextRef.current = options?.initialPrompt ?? null;
 
       try {
-        const outputCtx = new AudioContext({ sampleRate: 24000 });
+        let outputCtx: AudioContext;
+        try {
+          outputCtx = new AudioContext({ sampleRate: 24000 });
+        } catch {
+          outputCtx = new AudioContext();
+        }
         outputCtxRef.current = outputCtx;
         if (outputCtx.state === 'suspended') {
           await outputCtx.resume();
         }
+        // Unlock iOS Safari audio output synchronously inside user gesture
+        const unlockBuffer = outputCtx.createBuffer(1, 1, 24000);
+        const unlockSource = outputCtx.createBufferSource();
+        unlockSource.buffer = unlockBuffer;
+        unlockSource.connect(outputCtx.destination);
+        unlockSource.start(0);
+
         const analyser = outputCtx.createAnalyser();
         analyser.fftSize = 128;
         analyser.connect(outputCtx.destination);
@@ -315,8 +560,37 @@ export function useTeddyLive(language: SupportedLang) {
       }
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/live?lang=${language}`);
+      const ws = new WebSocket(
+        `${protocol}//${window.location.host}/live?lang=${languageRef.current}`
+      );
       wsRef.current = ws;
+      transportModeRef.current = 'ws';
+
+      let receivedReady = false;
+      let fellBackToSse = false;
+
+      const triggerSseFallback = () => {
+        if (fellBackToSse || receivedReady || wsRef.current !== ws) return;
+        fellBackToSse = true;
+        window.clearTimeout(connectTimeout);
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        wsRef.current = null;
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+        void connectViaSse();
+      };
+
+      const connectTimeout = window.setTimeout(() => {
+        if (!receivedReady) {
+          triggerSseFallback();
+        }
+      }, 4500);
 
       ws.onmessage = (event) => {
         let msg: ServerToClientMessage;
@@ -325,78 +599,41 @@ export function useTeddyLive(language: SupportedLang) {
         } catch {
           return;
         }
-
         if (msg.type === 'ready') {
-          updateStatus('listening');
-          void startMicCapture(ws);
-          if (pendingTextRef.current) {
-            const promptText = pendingTextRef.current;
-            pendingTextRef.current = null;
-            setTranscript((prev) =>
-              finalizeActiveTranscripts(
-                appendTranscriptChunk(prev, 'user', promptText, nextId)
-              )
-            );
-            ws.send(JSON.stringify({ type: 'text', text: promptText }));
-          }
-          return;
+          receivedReady = true;
+          window.clearTimeout(connectTimeout);
         }
-
-        if (msg.type === 'audio') {
-          scheduleOutputAudio(msg.data);
-          return;
-        }
-
-        if (msg.type === 'input_transcript') {
-          setTranscript((prev) => appendTranscriptChunk(prev, 'user', msg.text, nextId));
-          return;
-        }
-
-        if (msg.type === 'output_transcript') {
-          setTranscript((prev) => appendTranscriptChunk(prev, 'teddy', msg.text, nextId));
-          return;
-        }
-
-        if (msg.type === 'interrupted') {
-          stopPlaybackQueue();
-          setTranscript((prev) => finalizeActiveTranscripts(prev));
-          updateStatus('listening');
-          return;
-        }
-
-        if (msg.type === 'turn_complete') {
-          setTranscript((prev) => finalizeActiveTranscripts(prev));
-          if (activeSourcesRef.current.size === 0 && statusRef.current === 'speaking') {
-            updateStatus('listening');
-          }
-          return;
-        }
-
-        if (msg.type === 'error') {
-          setErrorMessage(msg.message);
-          updateStatus('error');
-          cleanupAudio();
-        }
+        handleServerMessage(msg);
       };
 
       ws.onerror = () => {
-        setErrorMessage('Unable to connect to Teddy’s live voice service.');
+        if (!receivedReady) {
+          triggerSseFallback();
+          return;
+        }
+        setErrorMessage('Teddy’s live voice connection was interrupted.');
         updateStatus('error');
+        teardownTransport();
         cleanupAudio();
       };
 
       ws.onclose = () => {
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-          cleanupAudio();
-          setTranscript((prev) => finalizeActiveTranscripts(prev));
-          if (statusRef.current !== 'error') {
-            updateStatus('idle');
-          }
+        window.clearTimeout(connectTimeout);
+        if (wsRef.current !== ws) return;
+        if (!receivedReady && !fellBackToSse && statusRef.current === 'connecting') {
+          triggerSseFallback();
+          return;
+        }
+        wsRef.current = null;
+        transportModeRef.current = 'none';
+        cleanupAudio();
+        setTranscript((prev) => finalizeActiveTranscripts(prev));
+        if (statusRef.current !== 'error') {
+          updateStatus('idle');
         }
       };
     },
-    [cleanupAudio, language, nextId, scheduleOutputAudio, startMicCapture, stopPlaybackQueue, updateStatus]
+    [cleanupAudio, connectViaSse, handleServerMessage, teardownTransport, updateStatus]
   );
 
   const sendTextPrompt = useCallback(
@@ -404,18 +641,20 @@ export function useTeddyLive(language: SupportedLang) {
       const text = rawText.trim();
       if (!text) return;
 
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN && (statusRef.current === 'listening' || statusRef.current === 'speaking')) {
+      if (
+        transportModeRef.current !== 'none' &&
+        (statusRef.current === 'listening' || statusRef.current === 'speaking')
+      ) {
         setTranscript((prev) =>
           finalizeActiveTranscripts(appendTranscriptChunk(prev, 'user', text, nextId))
         );
-        ws.send(JSON.stringify({ type: 'text', text }));
+        sendClientMessage({ type: 'text', text });
         return;
       }
 
       await connect({ initialPrompt: text });
     },
-    [connect, nextId]
+    [connect, nextId, sendClientMessage]
   );
 
   const toggleMute = useCallback(() => {
@@ -435,11 +674,13 @@ export function useTeddyLive(language: SupportedLang) {
 
   // Sync language changes mid-session seamlessly
   useEffect(() => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'set_language', lang: language }));
+    if (
+      transportModeRef.current !== 'none' &&
+      (statusRef.current === 'listening' || statusRef.current === 'speaking')
+    ) {
+      sendClientMessage({ type: 'set_language', lang: language });
     }
-  }, [language]);
+  }, [language, sendClientMessage]);
 
   useEffect(() => {
     return () => {

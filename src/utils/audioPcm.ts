@@ -69,3 +69,20 @@ export function computeRmsLevel(samples: Float32Array): number {
   const rms = Math.sqrt(sumSquares / samples.length);
   return Math.min(1, rms * 3.2);
 }
+
+export function downsampleTo16k(samples: Float32Array, inputSampleRate: number): Float32Array {
+  if (inputSampleRate === 16000 || inputSampleRate <= 0 || samples.length === 0) {
+    return samples;
+  }
+  const ratio = inputSampleRate / 16000;
+  const outputLength = Math.max(1, Math.floor(samples.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i += 1) {
+    const srcIndex = i * ratio;
+    const low = Math.floor(srcIndex);
+    const high = Math.min(samples.length - 1, low + 1);
+    const frac = srcIndex - low;
+    result[i] = samples[low] * (1 - frac) + samples[high] * frac;
+  }
+  return result;
+}

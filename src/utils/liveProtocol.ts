@@ -29,22 +29,42 @@ export function normalizeSupportedLang(raw: string | null | undefined): Supporte
 
 export function parseClientMessage(raw: string): ClientToServerMessage | null {
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return null;
-
-    if (parsed.type === 'audio' && typeof parsed.data === 'string' && parsed.data.length > 0) {
-      return { type: 'audio', data: parsed.data };
-    }
-    if (parsed.type === 'text' && typeof parsed.text === 'string' && parsed.text.trim().length > 0) {
-      return { type: 'text', text: parsed.text.trim() };
-    }
-    if (parsed.type === 'set_language' && typeof parsed.lang === 'string') {
-      return { type: 'set_language', lang: normalizeSupportedLang(parsed.lang) };
-    }
-    return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return validateClientMessageObject(parsed);
   } catch {
     return null;
   }
+}
+
+export function validateClientMessageObject(parsed: unknown): ClientToServerMessage | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const obj = parsed as Record<string, unknown>;
+
+  if (obj.type === 'audio' && typeof obj.data === 'string' && obj.data.length > 0) {
+    return { type: 'audio', data: obj.data };
+  }
+  if (obj.type === 'text' && typeof obj.text === 'string' && obj.text.trim().length > 0) {
+    return { type: 'text', text: obj.text.trim() };
+  }
+  if (obj.type === 'set_language' && typeof obj.lang === 'string') {
+    return { type: 'set_language', lang: normalizeSupportedLang(obj.lang) };
+  }
+  return null;
+}
+
+export function parseClientInputBatch(body: unknown): ClientToServerMessage[] {
+  if (!body || typeof body !== 'object') return [];
+  const record = body as Record<string, unknown>;
+  if (Array.isArray(record.messages)) {
+    const results: ClientToServerMessage[] = [];
+    for (const item of record.messages) {
+      const valid = validateClientMessageObject(item);
+      if (valid) results.push(valid);
+    }
+    return results;
+  }
+  const single = validateClientMessageObject(body);
+  return single ? [single] : [];
 }
 
 export interface TranscriptEntry {

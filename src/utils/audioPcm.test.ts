@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeRmsLevel,
+  downsampleTo16k,
   float32ToInt16Pcm,
   float32ToPcm16Base64,
   int16PcmToFloat32,
@@ -46,4 +47,16 @@ test('computeRmsLevel returns 0 for silence and clamps loud signals to 1', () =>
   const soft = new Float32Array([0.1, -0.1, 0.1, -0.1]);
   const level = computeRmsLevel(soft);
   assert.ok(level > 0.2 && level < 0.4);
+});
+
+test('downsampleTo16k converts 48kHz audio to 16kHz and passes through 16kHz unchanged', () => {
+  const same = new Float32Array([0.1, 0.2, 0.3]);
+  assert.equal(downsampleTo16k(same, 16000), same);
+
+  const at48k = new Float32Array([0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
+  const down = downsampleTo16k(at48k, 48000);
+  assert.equal(down.length, 3);
+  assert.ok(Math.abs(down[0] - 0) < 0.001);
+  assert.ok(Math.abs(down[1] - 0.3) < 0.001);
+  assert.ok(Math.abs(down[2] - 0.6) < 0.001);
 });

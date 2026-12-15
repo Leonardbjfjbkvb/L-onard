@@ -1,23 +1,28 @@
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'crypto';
+import express, { type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { GoogleGenAI, type LiveServerMessage, Modality } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import { buildTeddySystemInstruction, type SupportedLang } from './src/data/leonardProfile.ts';
 import {
   LIVE_MODEL_NAME,
   TEDDY_VOICE_NAME,
   normalizeSupportedLang,
+  parseClientInputBatch,
   parseClientMessage,
+  type ClientToServerMessage,
   type ServerToClientMessage,
 } from './src/utils/liveProtocol.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+// Container nginx listens on PORT=8080 and proxies to DEFAULT_APP_PORT=3000.
+// Never bind to 8080 when nginx owns it.
+const PORT = Number(process.env.DEFAULT_APP_PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 // Live API (BidiGenerateContent) requires v1beta on @google/genai >= 3.0.0.
@@ -31,15 +36,172 @@ export const liveAi = new GoogleGenAI({
   },
 });
 
-function sendJson(ws: WebSocket, payload: ServerToClientMessage) {
+type LiveSession = Awaited<ReturnType<typeof liveAi.live.connect>>;
+
+interface HttpLiveBridgeSession {
+  id: string;
+  lang: SupportedLang;
+  geminiSession: LiveSession | null;
+  sseRes: Response | null;
+  pendingEvents: ServerToClientMessage[];
+  pendingInputs: ClientToServerMessage[];
+  closed: boolean;
+  orphanTimer: NodeJS.Timeout | null;
+  keepaliveTimer: NodeJS.Timeout | null;
+}
+
+const httpSessions = new Map<string, HttpLiveBridgeSession>();
+
+function sendWsJson(ws: WebSocket, payload: ServerToClientMessage) {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
 }
 
+function writeSseEvent(res: Response, payload: ServerToClientMessage) {
+  if (!res.writableEnded) {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  }
+}
+
+function forwardMessageToSession(
+  session: LiveSession,
+  msg: ClientToServerMessage,
+  onLanguageUpdated: (lang: SupportedLang) => void
+) {
+  if (msg.type === 'audio') {
+    session.sendRealtimeInput({
+      audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+    });
+  } else if (msg.type === 'text') {
+    session.sendRealtimeInput({ text: msg.text });
+  } else if (msg.type === 'set_language') {
+    session.sendContextUpdate({
+      systemInstruction: buildTeddySystemInstruction(msg.lang),
+    });
+    onLanguageUpdated(msg.lang);
+  }
+}
+
+function createGeminiCallbacks(
+  lang: SupportedLang,
+  emit: (payload: ServerToClientMessage) => void,
+  onClose: () => void
+) {
+  return {
+    onopen: () => {
+      emit({
+        type: 'ready',
+        model: LIVE_MODEL_NAME,
+        voice: TEDDY_VOICE_NAME,
+        lang,
+      });
+    },
+    onmessage: (message: LiveServerMessage) => {
+      const content = message.serverContent;
+      if (!content) return;
+
+      if (content.inputTranscription?.text) {
+        emit({
+          type: 'input_transcript',
+          text: content.inputTranscription.text,
+        });
+      }
+
+      if (content.outputTranscription?.text) {
+        emit({
+          type: 'output_transcript',
+          text: content.outputTranscription.text,
+        });
+      }
+
+      for (const part of content.modelTurn?.parts ?? []) {
+        if (part.inlineData?.data) {
+          emit({
+            type: 'audio',
+            data: part.inlineData.data,
+          });
+        }
+      }
+
+      if (content.interrupted) {
+        emit({ type: 'interrupted' });
+      }
+
+      if (content.turnComplete) {
+        emit({ type: 'turn_complete' });
+      }
+    },
+    onerror: (err: unknown) => {
+      const message =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'message' in err
+            ? String((err as { message: unknown }).message)
+            : 'Gemini Live connection encountered an error.';
+      emit({ type: 'error', message });
+    },
+    onclose: () => {
+      onClose();
+    },
+  };
+}
+
+async function connectGeminiLiveSession(
+  lang: SupportedLang,
+  emit: (payload: ServerToClientMessage) => void,
+  onClose: () => void
+): Promise<LiveSession> {
+  return liveAi.live.connect({
+    model: LIVE_MODEL_NAME,
+    config: {
+      responseModalities: [Modality.AUDIO],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: TEDDY_VOICE_NAME,
+          },
+        },
+      },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      systemInstruction: buildTeddySystemInstruction(lang),
+    },
+    callbacks: createGeminiCallbacks(lang, emit, onClose),
+  });
+}
+
+function closeHttpBridgeSession(sessionId: string) {
+  const entry = httpSessions.get(sessionId);
+  if (!entry || entry.closed) return;
+  entry.closed = true;
+  httpSessions.delete(sessionId);
+
+  if (entry.orphanTimer) {
+    clearTimeout(entry.orphanTimer);
+    entry.orphanTimer = null;
+  }
+  if (entry.keepaliveTimer) {
+    clearInterval(entry.keepaliveTimer);
+    entry.keepaliveTimer = null;
+  }
+  if (entry.geminiSession) {
+    try {
+      entry.geminiSession.close();
+    } catch {
+      // Ignore close error
+    }
+    entry.geminiSession = null;
+  }
+  if (entry.sseRes && !entry.sseRes.writableEnded) {
+    entry.sseRes.end();
+  }
+  entry.sseRes = null;
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -71,6 +233,155 @@ async function startServer() {
     }
   });
 
+  // HTTP/SSE Live API bridge for environments where WebSocket upgrades are blocked
+  app.post('/api/live/start', async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'Gemini API key is missing on the server. Configure GEMINI_API_KEY in Secrets.',
+      });
+      return;
+    }
+
+    const lang = normalizeSupportedLang(
+      typeof req.body?.lang === 'string' ? req.body.lang : undefined
+    );
+    const sessionId = crypto.randomUUID();
+    const bridge: HttpLiveBridgeSession = {
+      id: sessionId,
+      lang,
+      geminiSession: null,
+      sseRes: null,
+      pendingEvents: [],
+      pendingInputs: [],
+      closed: false,
+      orphanTimer: null,
+      keepaliveTimer: null,
+    };
+
+    const emit = (payload: ServerToClientMessage) => {
+      if (bridge.closed) return;
+      if (bridge.sseRes && !bridge.sseRes.writableEnded) {
+        writeSseEvent(bridge.sseRes, payload);
+      } else {
+        bridge.pendingEvents.push(payload);
+      }
+    };
+
+    httpSessions.set(sessionId, bridge);
+    bridge.orphanTimer = setTimeout(() => {
+      if (!bridge.sseRes) {
+        closeHttpBridgeSession(sessionId);
+      }
+    }, 20000);
+
+    try {
+      const geminiSession = await connectGeminiLiveSession(lang, emit, () => {
+        closeHttpBridgeSession(sessionId);
+      });
+
+      if (bridge.closed) {
+        geminiSession.close();
+        return;
+      }
+
+      bridge.geminiSession = geminiSession;
+      while (bridge.pendingInputs.length > 0) {
+        const nextMsg = bridge.pendingInputs.shift();
+        if (nextMsg) {
+          forwardMessageToSession(geminiSession, nextMsg, (updatedLang) => {
+            bridge.lang = updatedLang;
+            emit({ type: 'language_updated', lang: updatedLang });
+          });
+        }
+      }
+
+      res.json({
+        sessionId,
+        model: LIVE_MODEL_NAME,
+        voice: TEDDY_VOICE_NAME,
+        lang,
+      });
+    } catch (err) {
+      closeHttpBridgeSession(sessionId);
+      const message =
+        err instanceof Error ? err.message : 'Unable to establish Gemini 4 Live session.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/live/events/:sessionId', (req, res) => {
+    const bridge = httpSessions.get(req.params.sessionId);
+    if (!bridge || bridge.closed) {
+      res.status(404).json({ error: 'Live session not found or already closed.' });
+      return;
+    }
+
+    if (bridge.orphanTimer) {
+      clearTimeout(bridge.orphanTimer);
+      bridge.orphanTimer = null;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    bridge.sseRes = res;
+
+    while (bridge.pendingEvents.length > 0) {
+      const ev = bridge.pendingEvents.shift();
+      if (ev) writeSseEvent(res, ev);
+    }
+
+    bridge.keepaliveTimer = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    req.on('close', () => {
+      closeHttpBridgeSession(bridge.id);
+    });
+  });
+
+  app.post('/api/live/input/:sessionId', (req, res) => {
+    const bridge = httpSessions.get(req.params.sessionId);
+    if (!bridge || bridge.closed) {
+      res.status(404).json({ error: 'Live session not found or already closed.' });
+      return;
+    }
+
+    const messages = parseClientInputBatch(req.body);
+    if (messages.length === 0) {
+      res.status(400).json({ error: 'Invalid input payload.' });
+      return;
+    }
+
+    for (const msg of messages) {
+      if (!bridge.geminiSession) {
+        bridge.pendingInputs.push(msg);
+      } else {
+        forwardMessageToSession(bridge.geminiSession, msg, (updatedLang) => {
+          bridge.lang = updatedLang;
+          const payload: ServerToClientMessage = { type: 'language_updated', lang: updatedLang };
+          if (bridge.sseRes && !bridge.sseRes.writableEnded) {
+            writeSseEvent(bridge.sseRes, payload);
+          } else {
+            bridge.pendingEvents.push(payload);
+          }
+        });
+      }
+    }
+
+    res.status(202).json({ accepted: messages.length });
+  });
+
+  app.post('/api/live/stop/:sessionId', (req, res) => {
+    closeHttpBridgeSession(req.params.sessionId);
+    res.status(204).end();
+  });
+
   if (IS_PRODUCTION) {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -80,7 +391,10 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -107,7 +421,7 @@ async function startServer() {
     let currentLang: SupportedLang = normalizeSupportedLang(url.searchParams.get('lang'));
 
     if (!process.env.GEMINI_API_KEY) {
-      sendJson(clientWs, {
+      sendWsJson(clientWs, {
         type: 'error',
         message: 'Gemini API key is missing on the server. Configure GEMINI_API_KEY in Secrets.',
       });
@@ -115,7 +429,7 @@ async function startServer() {
       return;
     }
 
-    let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let session: LiveSession | null = null;
     let isClosing = false;
     const pendingMessages: string[] = [];
 
@@ -139,20 +453,10 @@ async function startServer() {
       if (!session) return;
       const msg = parseClientMessage(raw);
       if (!msg) return;
-
-      if (msg.type === 'audio') {
-        session.sendRealtimeInput({
-          audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
-        });
-      } else if (msg.type === 'text') {
-        session.sendRealtimeInput({ text: msg.text });
-      } else if (msg.type === 'set_language') {
-        currentLang = msg.lang;
-        session.sendContextUpdate({
-          systemInstruction: buildTeddySystemInstruction(currentLang),
-        });
-        sendJson(clientWs, { type: 'language_updated', lang: currentLang });
-      }
+      forwardMessageToSession(session, msg, (updatedLang) => {
+        currentLang = updatedLang;
+        sendWsJson(clientWs, { type: 'language_updated', lang: currentLang });
+      });
     };
 
     clientWs.on('message', (data) => {
@@ -173,79 +477,11 @@ async function startServer() {
     });
 
     try {
-      session = await liveAi.live.connect({
-        model: LIVE_MODEL_NAME,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: TEDDY_VOICE_NAME,
-              },
-            },
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          systemInstruction: buildTeddySystemInstruction(currentLang),
-        },
-        callbacks: {
-          onopen: () => {
-            sendJson(clientWs, {
-              type: 'ready',
-              model: LIVE_MODEL_NAME,
-              voice: TEDDY_VOICE_NAME,
-              lang: currentLang,
-            });
-          },
-          onmessage: (message: LiveServerMessage) => {
-            const content = message.serverContent;
-            if (!content) return;
-
-            if (content.inputTranscription?.text) {
-              sendJson(clientWs, {
-                type: 'input_transcript',
-                text: content.inputTranscription.text,
-              });
-            }
-
-            if (content.outputTranscription?.text) {
-              sendJson(clientWs, {
-                type: 'output_transcript',
-                text: content.outputTranscription.text,
-              });
-            }
-
-            for (const part of content.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                sendJson(clientWs, {
-                  type: 'audio',
-                  data: part.inlineData.data,
-                });
-              }
-            }
-
-            if (content.interrupted) {
-              sendJson(clientWs, { type: 'interrupted' });
-            }
-
-            if (content.turnComplete) {
-              sendJson(clientWs, { type: 'turn_complete' });
-            }
-          },
-          onerror: (err: unknown) => {
-            const message =
-              err instanceof Error
-                ? err.message
-                : typeof err === 'object' && err !== null && 'message' in err
-                  ? String((err as { message: unknown }).message)
-                  : 'Gemini Live connection encountered an error.';
-            sendJson(clientWs, { type: 'error', message });
-          },
-          onclose: () => {
-            closeAll();
-          },
-        },
-      });
+      session = await connectGeminiLiveSession(
+        currentLang,
+        (payload) => sendWsJson(clientWs, payload),
+        closeAll
+      );
 
       if (isClosing) {
         session.close();
@@ -259,7 +495,7 @@ async function startServer() {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Unable to establish Gemini 4 Live session.';
-      sendJson(clientWs, { type: 'error', message });
+      sendWsJson(clientWs, { type: 'error', message });
       closeAll();
     }
   });
