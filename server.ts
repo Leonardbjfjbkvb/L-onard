@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, type LiveServerMessage, Modality } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import { buildTeddySystemInstruction, type SupportedLang } from './src/data/leonardProfile.ts';
+import { createLiveEphemeralSession } from './src/server/liveToken.ts';
 import {
   LIVE_MODEL_NAME,
   TEDDY_VOICE_NAME,
@@ -215,7 +216,28 @@ async function startServer() {
       model: LIVE_MODEL_NAME,
       voice: TEDDY_VOICE_NAME,
       hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+      supportsEphemeralToken: true,
     });
+  });
+
+  app.post('/api/live/token', async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is missing on the server. Configure GEMINI_API_KEY in Secrets.',
+      });
+      return;
+    }
+    try {
+      const lang = normalizeSupportedLang(
+        typeof req.body?.lang === 'string' ? req.body.lang : undefined
+      );
+      const session = await createLiveEphemeralSession(lang);
+      res.json(session);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to establish Gemini 4 Live session.';
+      res.status(502).json({ error: message });
+    }
   });
 
   app.get('/api/voices/check', async (_req, res) => {

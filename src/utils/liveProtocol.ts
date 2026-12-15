@@ -175,15 +175,15 @@ export function formatVoiceConnectionDiagnostic(params: {
   if (hasApiKey === false) {
     switch (lang) {
       case 'fr':
-        return 'La clé GEMINI_API_KEY est manquante sur le serveur. Configurez-la dans les variables d’environnement / Secrets.';
+        return 'La clé GEMINI_API_KEY est manquante sur le serveur. Ajoutez-la dans Vercel (Environment Variables) ou Secrets.';
       case 'es':
-        return 'Falta la clave GEMINI_API_KEY en el servidor. Configúrela en Secrets / variables de entorno.';
+        return 'Falta la clave GEMINI_API_KEY en el servidor. Configúrela en Vercel (Environment Variables) o Secrets.';
       case 'pt':
-        return 'A chave GEMINI_API_KEY está ausente no servidor. Configure-a nas variáveis de ambiente / Secrets.';
+        return 'A chave GEMINI_API_KEY está ausente no servidor. Configure-a na Vercel (Environment Variables) ou Secrets.';
       case 'zh':
-        return '服务器缺少 GEMINI_API_KEY，请在环境变量或 Secrets 中配置。';
+        return '服务器缺少 GEMINI_API_KEY，请在 Vercel 环境变量（Environment Variables）或 Secrets 中配置。';
       default:
-        return 'GEMINI_API_KEY is missing on the server. Configure it in your Secrets or environment variables.';
+        return 'GEMINI_API_KEY is missing on the server. Configure it in Vercel Environment Variables or Secrets.';
     }
   }
 
@@ -204,4 +204,151 @@ export function formatVoiceConnectionDiagnostic(params: {
       return 'Unable to connect to Teddy’s live voice service. Please try again.';
   }
 }
+
+export function buildConstrainedGeminiWsUrl(token: string): string {
+  return `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(token)}`;
+}
+
+export function buildConstrainedSetupPayload(params: {
+  model: string;
+  voice: string;
+  systemInstruction: string;
+}): Record<string, unknown> {
+  return {
+    setup: {
+      model: params.model,
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: params.voice,
+            },
+          },
+        },
+      },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      systemInstruction: {
+        parts: [{ text: params.systemInstruction }],
+      },
+    },
+  };
+}
+
+const LANGUAGE_SWITCH_LABELS: Record<SupportedLang, string> = {
+  en: 'English',
+  fr: 'French',
+  es: 'Spanish',
+  pt: 'Portuguese',
+  zh: 'Mandarin Chinese',
+};
+
+export function serializeConstrainedClientMessage(
+  msg: ClientToServerMessage
+): Record<string, unknown> {
+  if (msg.type === 'audio') {
+    return {
+      realtimeInput: {
+        audio: {
+          data: msg.data,
+          mimeType: 'audio/pcm;rate=16000',
+        },
+      },
+    };
+  }
+
+  if (msg.type === 'text') {
+    return {
+      realtimeInput: {
+        text: msg.text,
+      },
+    };
+  }
+
+  return {
+    clientContent: {
+      turns: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `[Concierge language preference changed to ${LANGUAGE_SWITCH_LABELS[msg.lang]}. Reply in ${LANGUAGE_SWITCH_LABELS[msg.lang]} unless addressed in another language.]`,
+            },
+          ],
+        },
+      ],
+      turnComplete: false,
+    },
+  };
+}
+
+export function parseRawGeminiLiveMessage(
+  rawJson: string,
+  meta: { lang: SupportedLang; model?: string; voice?: string }
+): ServerToClientMessage[] {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+
+  if (!parsed || typeof parsed !== 'object') return [];
+  const out: ServerToClientMessage[] = [];
+
+  if (parsed.error && typeof parsed.error === 'object') {
+    const errObj = parsed.error as { message?: unknown };
+    out.push({
+      type: 'error',
+      message:
+        typeof errObj.message === 'string' && errObj.message.trim()
+          ? errObj.message
+          : 'Gemini Live connection encountered an error.',
+    });
+    return out;
+  }
+
+  if (parsed.setupComplete !== undefined) {
+    out.push({
+      type: 'ready',
+      model: meta.model ?? LIVE_MODEL_NAME,
+      voice: meta.voice ?? TEDDY_VOICE_NAME,
+      lang: meta.lang,
+    });
+  }
+
+  const content = parsed.serverContent as
+    | {
+        inputTranscription?: { text?: string };
+        outputTranscription?: { text?: string };
+        modelTurn?: { parts?: Array<{ inlineData?: { data?: string } }> };
+        interrupted?: boolean;
+        turnComplete?: boolean;
+      }
+    | undefined;
+
+  if (content) {
+    if (content.inputTranscription?.text) {
+      out.push({ type: 'input_transcript', text: content.inputTranscription.text });
+    }
+    if (content.outputTranscription?.text) {
+      out.push({ type: 'output_transcript', text: content.outputTranscription.text });
+    }
+    for (const part of content.modelTurn?.parts ?? []) {
+      if (part.inlineData?.data) {
+        out.push({ type: 'audio', data: part.inlineData.data });
+      }
+    }
+    if (content.interrupted) {
+      out.push({ type: 'interrupted' });
+    }
+    if (content.turnComplete) {
+      out.push({ type: 'turn_complete' });
+    }
+  }
+
+  return out;
+}
+
 

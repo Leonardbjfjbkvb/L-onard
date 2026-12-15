@@ -6,12 +6,16 @@ import {
 } from '../data/leonardProfile';
 import {
   appendTranscriptChunk,
+  buildConstrainedGeminiWsUrl,
+  buildConstrainedSetupPayload,
   finalizeActiveTranscripts,
   formatVoiceConnectionDiagnostic,
   normalizeSupportedLang,
   parseClientInputBatch,
   parseClientMessage,
+  parseRawGeminiLiveMessage,
   parseServerSseChunk,
+  serializeConstrainedClientMessage,
   type TranscriptEntry,
 } from './liveProtocol';
 
@@ -124,4 +128,53 @@ test('formatVoiceConnectionDiagnostic gives clear localized errors for static ho
   const detailMsg = formatVoiceConnectionDiagnostic({ lang: 'fr', detail: 'Custom upstream error' });
   assert.equal(detailMsg, 'Custom upstream error');
 });
+
+test('constrained Gemini Live WebSocket URL, setup payload, and client serialization match protocol', () => {
+  const url = buildConstrainedGeminiWsUrl('auth_tokens/abc+123');
+  assert.match(url, /^wss:\/\/generativelanguage\.googleapis\.com\/ws\/.*BidiGenerateContentConstrained\?access_token=auth_tokens%2Fabc%2B123$/);
+
+  const setup = buildConstrainedSetupPayload({
+    model: 'models/gemini-4-live',
+    voice: 'Charon',
+    systemInstruction: 'Teddy prompt',
+  }) as { setup: { model: string; generationConfig: { responseModalities: string[] } } };
+  assert.equal(setup.setup.model, 'models/gemini-4-live');
+  assert.deepEqual(setup.setup.generationConfig.responseModalities, ['AUDIO']);
+
+  assert.deepEqual(serializeConstrainedClientMessage({ type: 'audio', data: 'PCM' }), {
+    realtimeInput: { audio: { data: 'PCM', mimeType: 'audio/pcm;rate=16000' } },
+  });
+  assert.deepEqual(serializeConstrainedClientMessage({ type: 'text', text: 'Hola' }), {
+    realtimeInput: { text: 'Hola' },
+  });
+  const langMsg = serializeConstrainedClientMessage({ type: 'set_language', lang: 'zh' }) as {
+    clientContent: { turnComplete: boolean; turns: Array<{ parts: Array<{ text: string }> }> };
+  };
+  assert.equal(langMsg.clientContent.turnComplete, false);
+  assert.match(langMsg.clientContent.turns[0].parts[0].text, /Mandarin Chinese/);
+});
+
+test('parseRawGeminiLiveMessage converts raw BidiGenerateContentConstrained frames to ServerToClientMessage', () => {
+  assert.deepEqual(
+    parseRawGeminiLiveMessage(JSON.stringify({ setupComplete: {} }), { lang: 'es' }),
+    [{ type: 'ready', model: 'gemini-4-live', voice: 'Charon', lang: 'es' }]
+  );
+
+  const combined = parseRawGeminiLiveMessage(
+    JSON.stringify({
+      serverContent: {
+        outputTranscription: { text: 'Buenos días' },
+        modelTurn: { parts: [{ inlineData: { data: 'AAAA' } }] },
+        turnComplete: true,
+      },
+    }),
+    { lang: 'es' }
+  );
+  assert.deepEqual(combined, [
+    { type: 'output_transcript', text: 'Buenos días' },
+    { type: 'audio', data: 'AAAA' },
+    { type: 'turn_complete' },
+  ]);
+});
+
 

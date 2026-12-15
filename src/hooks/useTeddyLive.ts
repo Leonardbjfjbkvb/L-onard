@@ -8,9 +8,13 @@ import {
 } from '../utils/audioPcm';
 import {
   appendTranscriptChunk,
+  buildConstrainedGeminiWsUrl,
+  buildConstrainedSetupPayload,
   finalizeActiveTranscripts,
   formatVoiceConnectionDiagnostic,
+  parseRawGeminiLiveMessage,
   parseServerSseChunk,
+  serializeConstrainedClientMessage,
   type ClientToServerMessage,
   type ServerToClientMessage,
   type TranscriptEntry,
@@ -67,7 +71,7 @@ export function useTeddyLive(language: SupportedLang) {
   const httpAudioQueueRef = useRef<ClientToServerMessage[]>([]);
   const httpFlushTimerRef = useRef<number | null>(null);
   const httpSendingRef = useRef<boolean>(false);
-  const transportModeRef = useRef<'none' | 'ws' | 'sse'>('none');
+  const transportModeRef = useRef<'none' | 'ws' | 'direct_ws' | 'sse'>('none');
 
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
@@ -190,6 +194,14 @@ export function useTeddyLive(language: SupportedLang) {
         const ws = wsRef.current;
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(msg));
+        }
+        return;
+      }
+
+      if (transportModeRef.current === 'direct_ws') {
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(serializeConstrainedClientMessage(msg)));
         }
         return;
       }
@@ -350,6 +362,11 @@ export function useTeddyLive(language: SupportedLang) {
       streamRef.current = stream;
       setMicAvailable(true);
       setNotice(null);
+
+      // Re-resume playback AudioContext in case iOS Safari suspended it during the mic prompt
+      if (outputCtxRef.current?.state === 'suspended') {
+        void outputCtxRef.current.resume().catch(() => {});
+      }
 
       let inputCtx: AudioContext;
       try {
@@ -621,6 +638,143 @@ export function useTeddyLive(language: SupportedLang) {
     }
   }, [cleanupAudio, diagnoseBackendFailure, handleServerMessage, teardownTransport, updateStatus]);
 
+  const connectViaEphemeralToken = useCallback(async () => {
+    try {
+      const tokenRes = await fetch('/api/live/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lang: languageRef.current }),
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+
+      const contentType = tokenRes.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        void connectViaSse();
+        return;
+      }
+
+      const payload = (await tokenRes.json().catch(() => ({}))) as {
+        token?: string;
+        model?: string;
+        voice?: string;
+        systemInstruction?: string;
+        error?: string;
+      };
+
+      if (tokenRes.status === 503) {
+        const msg = await diagnoseBackendFailure(payload.error);
+        setErrorMessage(msg);
+        updateStatus('error');
+        teardownTransport();
+        cleanupAudio();
+        return;
+      }
+
+      if (!tokenRes.ok || !payload.token || !payload.model || !payload.voice || !payload.systemInstruction) {
+        void connectViaSse();
+        return;
+      }
+
+      const directWs = new WebSocket(buildConstrainedGeminiWsUrl(payload.token));
+      wsRef.current = directWs;
+      transportModeRef.current = 'direct_ws';
+
+      let receivedReady = false;
+      let fellBackToSse = false;
+
+      const triggerSseFallback = () => {
+        if (fellBackToSse || receivedReady || wsRef.current !== directWs) return;
+        fellBackToSse = true;
+        window.clearTimeout(connectTimeout);
+        directWs.onopen = null;
+        directWs.onmessage = null;
+        directWs.onerror = null;
+        directWs.onclose = null;
+        wsRef.current = null;
+        try {
+          directWs.close();
+        } catch {
+          // Ignore
+        }
+        void connectViaSse();
+      };
+
+      const connectTimeout = window.setTimeout(() => {
+        if (!receivedReady) {
+          triggerSseFallback();
+        }
+      }, 4000);
+
+      directWs.onopen = () => {
+        directWs.send(
+          JSON.stringify(
+            buildConstrainedSetupPayload({
+              model: payload.model!,
+              voice: payload.voice!,
+              systemInstruction: payload.systemInstruction!,
+            })
+          )
+        );
+      };
+
+      directWs.onmessage = async (event) => {
+        let rawText: string;
+        if (typeof event.data === 'string') {
+          rawText = event.data;
+        } else if (event.data instanceof Blob) {
+          rawText = await event.data.text();
+        } else if (event.data instanceof ArrayBuffer) {
+          rawText = new TextDecoder().decode(event.data);
+        } else {
+          return;
+        }
+
+        const messages = parseRawGeminiLiveMessage(rawText, {
+          lang: languageRef.current,
+          model: payload.model,
+          voice: payload.voice,
+        });
+        for (const msg of messages) {
+          if (msg.type === 'ready') {
+            receivedReady = true;
+            window.clearTimeout(connectTimeout);
+          }
+          handleServerMessage(msg);
+        }
+      };
+
+      directWs.onerror = () => {
+        if (!receivedReady) {
+          triggerSseFallback();
+          return;
+        }
+        setErrorMessage('Teddy’s live voice connection was interrupted.');
+        updateStatus('error');
+        teardownTransport();
+        cleanupAudio();
+      };
+
+      directWs.onclose = () => {
+        window.clearTimeout(connectTimeout);
+        if (wsRef.current !== directWs) return;
+        if (!receivedReady && !fellBackToSse && statusRef.current === 'connecting') {
+          triggerSseFallback();
+          return;
+        }
+        wsRef.current = null;
+        transportModeRef.current = 'none';
+        cleanupAudio();
+        setTranscript((prev) => finalizeActiveTranscripts(prev));
+        if (statusRef.current !== 'error') {
+          updateStatus('idle');
+        }
+      };
+    } catch {
+      void connectViaSse();
+    }
+  }, [cleanupAudio, connectViaSse, diagnoseBackendFailure, handleServerMessage, teardownTransport, updateStatus]);
+
   const connect = useCallback(
     async (options?: { initialPrompt?: string }) => {
       if (
@@ -671,11 +825,11 @@ export function useTeddyLive(language: SupportedLang) {
       transportModeRef.current = 'ws';
 
       let receivedReady = false;
-      let fellBackToSse = false;
+      let fellBack = false;
 
-      const triggerSseFallback = () => {
-        if (fellBackToSse || receivedReady || wsRef.current !== ws) return;
-        fellBackToSse = true;
+      const triggerFallback = () => {
+        if (fellBack || receivedReady || wsRef.current !== ws) return;
+        fellBack = true;
         window.clearTimeout(connectTimeout);
         ws.onopen = null;
         ws.onmessage = null;
@@ -687,14 +841,14 @@ export function useTeddyLive(language: SupportedLang) {
         } catch {
           // Ignore
         }
-        void connectViaSse();
+        void connectViaEphemeralToken();
       };
 
       const connectTimeout = window.setTimeout(() => {
         if (!receivedReady) {
-          triggerSseFallback();
+          triggerFallback();
         }
-      }, 2500);
+      }, 2200);
 
       ws.onmessage = (event) => {
         let msg: ServerToClientMessage;
@@ -712,7 +866,7 @@ export function useTeddyLive(language: SupportedLang) {
 
       ws.onerror = () => {
         if (!receivedReady) {
-          triggerSseFallback();
+          triggerFallback();
           return;
         }
         setErrorMessage('Teddy’s live voice connection was interrupted.');
@@ -724,8 +878,8 @@ export function useTeddyLive(language: SupportedLang) {
       ws.onclose = () => {
         window.clearTimeout(connectTimeout);
         if (wsRef.current !== ws) return;
-        if (!receivedReady && !fellBackToSse && statusRef.current === 'connecting') {
-          triggerSseFallback();
+        if (!receivedReady && !fellBack && statusRef.current === 'connecting') {
+          triggerFallback();
           return;
         }
         wsRef.current = null;
@@ -737,7 +891,7 @@ export function useTeddyLive(language: SupportedLang) {
         }
       };
     },
-    [cleanupAudio, connectViaSse, handleServerMessage, teardownTransport, updateStatus]
+    [cleanupAudio, connectViaEphemeralToken, handleServerMessage, teardownTransport, updateStatus]
   );
 
   const sendTextPrompt = useCallback(
