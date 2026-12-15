@@ -413,6 +413,8 @@ async function startServer() {
     res.status(204).end();
   });
 
+  const httpServer = http.createServer(app);
+
   if (IS_PRODUCTION) {
     app.use(express.static(distDir));
     app.all('/api/*', (_req, res) => {
@@ -426,26 +428,27 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
 
   httpServer.on('upgrade', (request, socket, head) => {
     const host = request.headers.host ?? `localhost:${PORT}`;
     const url = new URL(request.url ?? '/', `http://${host}`);
-    if (url.pathname !== '/live') {
-      socket.destroy();
+    if (url.pathname === '/live') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
       return;
     }
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit('connection', ws, request);
-    });
+    if (IS_PRODUCTION || process.env.DISABLE_HMR === 'true') {
+      socket.destroy();
+    }
   });
 
   wss.on('connection', async (clientWs, request) => {
