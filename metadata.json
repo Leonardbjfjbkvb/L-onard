@@ -1,0 +1,6 @@
+{
+  "name": "Teddy — Voice Concierge for Léonard Barbey",
+  "description": "Multilingual Gemini 4 Live voice assistant for Léonard Barbey, specializing in luxury client experience, champagne, and wine tourism.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
